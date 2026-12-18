@@ -3,6 +3,7 @@
 #include "encoder.hpp"
 #include <mmsystem.h>
 #include "session.hpp"
+#include "modes.hpp"
 
 namespace {
 struct Precision {
@@ -46,12 +47,29 @@ int recorder_start_ex(const char* path,int x,int y,int w,int h,int fps,
     return invoke([&]{
         if (current) throw std::runtime_error("Recording already active");
         if (!path || !*path || w < 2 || h < 2 || w > 16384 || h > 16384 ||
-            w%2 || h%2 || fps < 1 || fps > 240)
-            throw std::invalid_argument("Expected even dimensions and 1..240 fps");
-        if ((flags & ~3) || ((out_w || out_h) && (out_w < 2 || out_h < 2 ||
-            out_w > 16384 || out_h > 16384 || out_w%2 || out_h%2)))
-            throw std::invalid_argument("Invalid flags or scaled dimensions");
-        current = new Session(path,x,y,w,h,fps,flags&1,flags&2,out_w,out_h);
+            fps < 1 || fps > 240)
+            throw std::invalid_argument("Expected dimensions in 2..16384 and 1..240 fps");
+        w = desktop::even_extent(w);
+        h = desktop::even_extent(h);
+        int mode = flags & ~REC_TIMESTAMPS;
+        if ((out_w || out_h) && (out_w < 2 || out_h < 2 ||
+            out_w > 16384 || out_h > 16384 || out_w%2 || out_h%2))
+            throw std::invalid_argument("Invalid scaled dimensions");
+        Conversion requested;
+        switch (mode) {
+            case 0:
+            case REC_SERIAL: requested = Conversion::mapped; break;
+            case REC_CPU: requested = Conversion::cpu; break;
+            case REC_BGRA: requested = Conversion::bgra; break;
+            case REC_GPU:
+            case REC_GPU_STRICT: requested = Conversion::gpu; break;
+            default: throw std::invalid_argument("Invalid recorder flags");
+        }
+        auto create = [&](Conversion active) {
+            return std::make_unique<Session>(path,x,y,w,h,fps,mode==REC_SERIAL,
+                bool(flags&REC_TIMESTAMPS),out_w,out_h,active);
+        };
+        current = (mode==REC_GPU_STRICT ? create(requested) : open_mode(requested,create)).release();
     });
 }
 

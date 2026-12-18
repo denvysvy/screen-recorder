@@ -5,7 +5,7 @@
 struct Desktop {
     using Surface = std::vector<uint8_t>;
     int calls{};
-    Desktop(int, int, int, int) {}
+    Desktop(int, int, int, int, int) {}
     void prepare(Surface& pixels,bool) { pixels.resize(320*180*4); }
     template<class Callback>
     void grab(Surface& pixels,unsigned,Profile& profile,bool,Callback callback) {
@@ -78,16 +78,23 @@ void verify_video(const char* path, int gap, int scale) {
 }
 
 template<int Gap>
-void run(const std::string& path, bool serial=false, int scale=1) {
+void run(const std::string& path, bool serial=false, int scale=1, Conversion mode=Conversion::mapped) {
     RecorderStats s{};
     std::string error;
     {
-        Recording<Desktop, Script<Gap>> test(path.c_str(),0,0,320,180,60,serial,false,320*scale,180*scale);
+        Recording<Desktop, Script<Gap>> test(path.c_str(),0,0,320,180,60,serial,false,320*scale,180*scale,mode);
         test.wait_for_capture_end();
         try {
             test.stop(s);
         } catch (const std::runtime_error& e) {
             error = e.what();
+        }
+        if (mode==Conversion::cpu) {
+            auto profile = test.report();
+            for (auto expected : {"pipeline=cpu ", "cpu_memcpy 2 ", "ram_bgra_to_nv12 2 ",
+                                  "staging_lifetime 2 ", "raw_peak_depth="})
+                if (profile.find(expected)==std::string::npos)
+                    throw std::runtime_error(std::string("missing measurement: ")+expected);
         }
     }
     std::cout << "gap=" << Gap << " encoder=" << s.encoder << " captured=" << s.captured
@@ -107,6 +114,7 @@ int main(int argc, char** argv) try {
     run<3>(std::string(argv[1]) + ".gap.mp4");
     run<3>(std::string(argv[1]) + ".serial.mp4",true);
     run<0>(std::string(argv[1]) + ".scaled.mp4",false,2);
+    run<3>(std::string(argv[1]) + ".cpu.mp4",false,1,Conversion::cpu);
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

@@ -85,6 +85,7 @@ function renderMainPage(){
   });
   window.addEventListener("render-size-icon",  e=>{
     stateMain.screen = e.detail.screen;
+    stateMain.dimensions = `${e.detail.width} × ${e.detail.height}`;
     renderScreen();
   });
 
@@ -160,7 +161,7 @@ function renderScreenIcon() {
   if (stateMain.screen === 'full') { 
     return '<img src="svg/screen.svg" alt="Full size icon" >'
   } else {
-    return '<img src="svg/selected.svg" alt="Selected size icon" >'
+    return `<img src="svg/selected.svg" alt="Selected size icon" title="${stateMain.dimensions}">`
   }
 }
 
@@ -501,7 +502,8 @@ async function startRecRequest() {
 }
 
 async function stopRecRequest() {
-  await window.pywebview.api.stop_record()
+  const result = await window.pywebview.api.stop_record();
+  if (result.warnings?.length) alert(result.warnings.join("\n"));
 }
 
 async function saveRecRequest(fileName, fileType) {
@@ -509,8 +511,6 @@ async function saveRecRequest(fileName, fileType) {
 }
 
 async function selectScreenSize() {
-  stateMain.screen = 'selected';
-  renderScreenIcon();
   await window.pywebview.api.screen_size_selector();
 }
 
@@ -519,7 +519,11 @@ async function configureDirectory() {
 }
 
 async function previewFile() {
-  await window.pywebview.api.open_preview();
+  try {
+    await window.pywebview.api.open_preview();
+  } catch (error) {
+    alert(String(error));
+  }
 }
 
 

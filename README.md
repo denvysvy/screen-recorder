@@ -98,11 +98,34 @@ The synthetic C++ tests exercise conversion, encoding, draining, duplicate frame
 
 ## Packaging
 
-`python build.py` builds the Release DLL and packages the app with PyInstaller. The app searches `ffmpeg/bin/recorder_engine.dll` beside the executable followed by `native/build/Release/recorder_engine.dll` and `native/build-msvc/Release/recorder_engine.dll` in development. Each DLL needs its matching FFmpeg runtime alongside it. Use `python build.py --python-only` for the existing Python capture path. Both packages require the FFmpeg CLI for export.
+From the repository root in Developer PowerShell, with Inno Setup 6 installed in its default machine-wide location, run the following commands. Close the standalone app before rebuilding. PyInstaller replaces the output folder, so move any recovery files out of it first.
+
+```powershell
+python build.py
+.\dist\recorder\recorder.exe
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" .\installer.iss
+& ".\out\Screen recorder setup.exe"
+```
+
+The build copies the Release engine into `dist/recorder/ffmpeg/bin`, checks its bytes and exported functions, loads it with restricted dependency search and checks the packaged FFmpeg CLI for the required encoders. MSVC links the engine CRT statically. Distribute the whole folder. The installer uses a writable per-user application directory. The computer needs WebView2 and compatible display drivers. See [Windows release checks](WINDOWS_TESTING.md).
+
+Development searches `native/build/Release`, then `native/build-msvc/Release`, then `ffmpeg/bin` for the DLL. Rebuild before launching `python main.py` after native changes. Use `python build.py --python-only` to omit the engine. Both builds require FFmpeg for export and audio preview.
 
 ## Recording and recovery
 
+At startup the app attempts GPU NV12 with NVENC, then V2, then Python MJPEG. Each failed attempt is logged in `app.log`. Stop reports the pipeline, encoder, measured desktop capture FPS, dropped and duplicated frames. A failure during recording is surfaced without switching engines. The supplied Windows 1080p120 runs averaged 56.98 captured FPS and 119.21 encoded FPS with 52.52% duplicates. The requested rate controls output timing.
+
+Preview opens the video in the Windows default player. With audio enabled the app first makes a temporary MP4 using the export settings. Microphone and Stereo Mix start independently. Mixing retains both inputs from the earliest sample through the latest, filling gaps with silence. If an input fails, the app reports the problem and keeps the remaining audio. If no samples arrive, the app warns before video-only export. The app buffers audio in memory until stop. Check memory use and synchronization during long recordings.
+
 The native path replaces MSS, the non-contiguous three-channel NumPy view, OpenCV MJPEG compression and the subsequent MP4 transcode. The original 30-frame queue can retain about 237 MiB of BGRA data at 1080p. A 1080p60 full-frame read alone moves about 475 MiB/s.
+
+### Audio timing
+
+Python timestamps are monotonic `perf_counter()` seconds. The native engine uses `steady_clock` and measures elapsed microseconds from its first frame. At stop the app subtracts that duration from the Python stop request time, before encoder drain. The Python fallback uses the first queued frame timestamp. Neither path compares absolute native and Python clock readings.
+
+PortAudio timestamps are local to each stream. Only the difference between callback and ADC time is used. Missing or implausible values fall back to callback arrival minus block duration. For tracks of at least 30 seconds the mixer estimates rate drift from the first and last callback windows and corrects deviations up to 0.5%. Larger deviations produce a warning. Sample loss or a driver stall cannot be reconstructed this way.
+
+Search `app.log` for `AUDIO_CLOCK`, `VIDEO_CLOCK` and `AUDIO_SYNC` to compare raw timestamps, start and end times, durations, invalid timestamp counts, rate estimates and offsets. These timestamps are independent of wall-clock log dates.
 
 ### Pipeline v2
 
@@ -121,8 +144,8 @@ DXGI output → capture worker → raw queue (3 slots)
 * The ABI of recorder_start, recorder_stop, recorder_error and RecorderStats is unchanged. recorder_start selects v2 at native crop size. recorder_start_ex adds flags (1 for serial, 2 for GPU timing) and optional even output dimensions. After stop, recorder_report returns a UTF-8 profile on that thread until the next start or stop. The Python wrapper reads it when available.
 
 * The C interface in `native/engine.h` supports one session. Serialize calls, supply a fresh UTF-8 output path and always call stop before unloading. An error string is valid until the next start or stop. Device loss or a display mode change ends capture. The writer attempts to finalize the partial file and reports the error at stop. Start a new recording to recreate the device.
-* Native capture accepts even dimensions on one unrotated output, in physical desktop pixels, at 1–240 requested FPS. A spanning virtual desktop, odd region, unavailable DLL or failed native initialization uses Python MJPEG/AVI. A missing hardware overlay cursor may be absent from DXGI frames.
-* Python continues to capture microphone and system audio independently. Export pads delayed native audio starts using the first PortAudio sample time relative to DLL startup. Clock drift and input driver timing can still affect synchronization. H.264 is copied into MP4 with optional AAC. Python MJPEG is transcoded to H.264. WebM uses VP9/Opus and Ogg uses Theora/Vorbis. Failed processing leaves source files under `capture/` for recovery.
+* Native capture accepts even dimensions on one unrotated output, in physical desktop pixels, at 1–240 requested FPS. The selector maps the displayed screenshot to physical coordinates, including negative monitor origins, and limits each drag to its starting monitor. Odd dimensions are rounded down by one pixel on the right or bottom before pipeline selection. For example, 1309×743 becomes 1308×742 at the same origin. Hover over the selected-area icon to check the recording size. A spanning full desktop, unavailable DLL or failed native initialization uses Python MJPEG/AVI. A missing hardware overlay cursor may be absent from DXGI frames.
+* Python continues to capture microphone and system audio independently. Export pads delayed audio starts using the first PortAudio sample time relative to video startup. Clock drift and input driver timing can still affect synchronization. H.264 is copied into MP4 with optional AAC. Python MJPEG is transcoded to H.264. WebM uses VP9/Opus and Ogg uses Theora/Vorbis. Failed processing leaves source files under `capture/` for recovery.
 
 ## Measuring capture
 
@@ -150,28 +173,51 @@ $bench = ".\native\build\Release\bench.exe"
 
 Report capture/s, encoded/s including drain, the encoder, display refresh rate and all counters. For a successful run, use (encoded − duplicated) / elapsed seconds to estimate delivered updates per second. Static desktops naturally yield many duplicates. Check file duration and frame count separately. A nominal stream rate alone cannot validate throughput. Also test a static screen, region selection, switching display modes, repeated sessions, preview, export failure and a visible clap with audio.
 
-### Paired Windows measurements
+### V3 conversion experiments
 
-From the repository root in Developer PowerShell, use a dedicated build directory. Keep a repeatable, continuously changing scene visible at the same refresh rate, on the same display and power profile. Avoid covering it with the console. Also run a static control. Check that the selected GPU, encoder and capture rectangle match across the pair.
+The Windows V2 measurements at 1080p60 recorded 18.16 and 27.59 ms per swscale call, with 359 and 703 staging-pool misses. That timer includes reading the mapped surface. A fast Map call alone cannot establish that subsequent CPU loads are fast.
+
+| Mode | Input and ownership | Encoder |
+| --- | --- | --- |
+| `serial` | One BGRA staging texture, synchronous mapping and swscale on the capture thread | NV12, existing codec selection |
+| `v2` | Three leased textures, asynchronous readback, swscale directly from mapped BGRA | NV12, existing codec selection |
+| `cpu` | Copy active rows to one reusable aligned BGRA scratch frame. Unmap and return the lease before running the same swscale conversion from RAM | NV12, existing codec selection |
+| `bgra` | Copy active BGRA rows into an FFmpeg reference-counted frame. No application-side NV12 conversion | NVENC packed BGRA or BGR0, H.264 4:2:0 |
+| `gpu` | Capture-adapter D3D11 video processor converts full-range BGRA to studio-range BT.709 NV12. Read back Y and interleaved UV with the driver pitch | NVENC NV12 |
+
+The app uses recorder_start_ex with REC_GPU_STRICT (32) to surface GPU startup failures and recorder_start for V2 compatibility. BGRA stays benchmark-only because Windows verification failed the range and matrix checks. In recorder_start_ex use one mode flag (0, 1, 4, 8 or 16 respectively for v2, serial, cpu, bgra or gpu) and optionally OR with 2 for GPU timing. Three worker threads, three staging slots, four processed queue entries and the encoder buffer ceiling remain unchanged for asynchronous modes. The GPU mode reuses a GPU input/output pair in immediate-context order. All experimental modes copy to CPU-owned buffers before unmapping. FFmpeg's mapped-memory copy routine is used for cache-line-aligned rows and pointers. Other layouts copy exactly the active bytes. At 1080p one packed frame is 7.91 MiB and NV12 is 2.97 MiB before padding. No shared cross-adapter surface is required.
+
+Benchmark GPU and BGRA modes require native crop size and retain their CPU retry on runtime errors during startup. The report names the active pipeline. Errors after startup end the session to avoid mixing incompatible streams. NVENC's advertised pixel formats and successful initialization do not prove that the driver converts colors correctly.
+
+### Windows comparison
+
+From the repository root in Developer PowerShell, keep the same continuously changing SDR scene visible on the same display and power profile. Avoid covering it with the console. Check the DXGI output and encoder in each log. Run a static control separately.
 
 ```powershell
 cmake -S native -B native/build-msvc -G "Visual Studio 17 2022" -A x64 -DRECORDER_TESTS=ON
-cmake --build native/build-msvc --config Release
+cmake --build native/build-msvc --config Release --parallel
 ctest --test-dir native/build-msvc -C Release --output-on-failure
 ctest --test-dir native/build-msvc -C Release -R "^session_smoke$" --repeat until-fail:50 --output-on-failure
-python native/benchmark.py --runs 2 --seconds 30
+$bin = ".\native\build-msvc\Release"
+& "$bin\color_smoke.exe" bars-bgra.mp4 bgra
+& "$bin\color_smoke.exe" bars-gpu.mp4 gpu 0
+python native/benchmark.py --runs 2 --seconds 30 --fps 60
 ```
 
-The runner alternates serial/v2 and v2/serial at 1080p30, 60 and 120. It creates a new bench-* directory beside bench.exe with MP4s, individual logs and summary.csv. Add `--qhd` only if a 2560×1440 rectangle fits. Use `--left` and `--top` for another desktop origin. The serial control uses the former two-worker design with one staging texture, zero-timeout acquire, synchronous Map and conversion before ReleaseFrame. Both modes share the current counters, pool, timestamp fixes and codec settings. This control is not the historical binary.
-
-Single runs also work without Python. Optional trailing output width and height resize the crop. Upscaling 1080p does not measure native QHD capture.
+The optional hardware color checks deliberately require the exact requested path. Use the Intel adapter index from the DXGI log in place of 0 if necessary. The tests decode black, white, red, green and blue bars and check the range, matrix, 8-bit 4:2:0 output, frame count, timestamps and duration. The CPU path retains swscale's default BT.601 coefficients and signals SMPTE 170M. The experimental hardware modes target limited BT.709. Exclude a mode if its color check fails. The GPU color test uses a synthetic texture and a blocking read for verification. The live benchmark tests asynchronous readback.
 
 ```powershell
-$bench = ".\native\build-msvc\Release\bench.exe"
-& $bench control.mp4 0 0 1920 1080 60 30 serial
-& $bench optimized.mp4 0 0 1920 1080 60 30 v2
-& $bench scaled.mp4 0 0 1920 1080 60 30 v2 1280 720
+# Matched test of the cost of reading mapped BGRA
+python native/benchmark.py --runs 2 --seconds 30 --fps 60 --modes v2 cpu
+# Full comparison at 1080p30, 60 and 120
+python native/benchmark.py --runs 2 --seconds 30
+# One run without Python
+& "$bin\bench.exe" gpu60.mp4 0 0 1920 1080 60 30 gpu
 ```
+
+The runner reverses mode order on even runs. It creates a new bench-* directory beside bench.exe with MP4s, logs and summary.csv. Add `--qhd` only if a 2560×1440 rectangle fits. Use `--left` and `--top` for another desktop origin. A failed launch leaves a log and the remaining runs continue. Filter out rows with fallback=True. The serial control shares the current scheduling fixes and encoder buffer pool.
+
+For matching V2 and CPU runs, readback.csv compares per-image means for the same encoder, dimensions and requested FPS. A positive mapped_minus_aligned_ms suggests reading mapped memory contributes to conversion cost. A positive mapped_minus_copy_and_aligned_ms means the difference also covers the copy. These are separate runs with potential workload, clock and cache variation. Confirm the result across repeats using staging lifetime and delivered updates.
 
 ### Reading the profile
 
@@ -189,7 +235,12 @@ Compare **capture_fps** and **delivered_updates_s** first. The latter counts enc
 
 Each row shows count, mean, approximate p95 (upper histogram bucket edge), max and total in milliseconds. Fixed histograms use 16 subdivisions per power of two. Timers overlap. Never add child stages to parent service times. Capture and processing service rows exclude first-frame setup. Encoder calls include drain and receive polls returning EAGAIN/EOF. Consumer wait measures idle time, queue latency measures time from push to pop.
 
-Compare p95 with the frame budget (16.67 ms at 60 FPS, 8.33 ms at 120 FPS). High raw queue latency with staging pressure points to readback or conversion. High processed latency with discarded updates points downstream. Check encoder_submit, packet_receive and mux_write separately. GPU timestamps are optional benchmark queries. Invalid or unavailable samples are omitted. copy_submit measures CPU submission including Flush in v2. Map counts individual attempts. CPU access to mapped pixels is fused into conversion, so cpu_memcpy has zero calls. Driver-internal copies are outside this metric.
+Compare p95 with the frame budget (16.67 ms at 60 FPS, 8.33 ms at 120 FPS). High raw queue latency with staging pressure points to readback or conversion. High processed latency with discarded updates points downstream. Check encoder_submit, packet_receive and mux_write separately. GPU timestamps are optional benchmark queries. Invalid or unavailable samples are omitted. copy_submit measures CPU submission including Flush in v2. Map counts individual attempts. For serial and V2, swscale reads mapped pixels directly. In the experimental modes cpu_memcpy measures copying the full active image, including both planes for NV12. Driver-internal copies are outside this metric.
+
+* image_processing includes Map retries, active copies, conversion and Unmap for real images. processing_service also includes timing-only samples. Compare image_processing p95, delivered_updates_s and duplicate_percent against the budget. A low processing time alone cannot establish throughput.
+* staging_lifetime covers acquisition, queue residence and readback through lease release for processed images. mapped_lifetime runs from successful Map through Unmap. Raw and processed queue mean/peak depths are sampled at enqueue attempts, including full queues.
+* video_processor_submit measures CPU submission. gpu_copy_and_vp times the combined GPU crop, conversion and staging copy when timestamps are valid. Do not treat it as isolated video-processor time.
+* cpu_percent is process CPU time normalized across logical processors. peak_working_set_mib and peak_commit_mib are process lifetime peaks. Once per second the control thread samples Windows PDH GPU Engine counters for the benchmark PID. The reported percentages average the busiest engine per sample overall and for VideoEncode and VideoProcessing. A driver may use other engine categories. These are process metrics across adapters, not whole-device utilization. A value of -1 indicates unavailable data. Check gpu_samples before interpreting the result.
 
 ## License
 

@@ -31,6 +31,7 @@ template<class Lease>
 struct Sample {
     int64_t tick{};
     Lease frame;
+    Clock::time_point acquired{};
 };
 
 template<class Capture, class Schedule = Realtime, class Codec = Encoder>
@@ -46,6 +47,8 @@ class Recording {
     std::unique_ptr<Codec> encoder;
     Textures textures;
     Frames frames;
+    Frame scratch;
+    const int source_width, source_height;
     typename Capture::Surface legacy_surface;
     Channel<Raw,3> raw;
     Channel<Processed,4> processed;
@@ -75,11 +78,23 @@ class Recording {
     Processed convert(Raw& item) {
         Processed output{item.tick,{}};
         if (item.frame) {
+            Metric::Timer work{profile.image_processing};
             output.frame = frames.take();
-            if (!output.frame) throw std::logic_error("NV12 pool invariant");
+            if (!output.frame) throw std::logic_error("frame pool invariant");
             capture.read(serial ? legacy_surface : *item.frame,profile,serial,[&](auto data, int pitch) {
-                encoder->convert_into(*output.frame,data,pitch);
+                if (scratch) {
+                    Metric::Timer copy{profile.memcpy_cpu};
+                    copy_rows(scratch->data[0],scratch->linesize[0],data,pitch,
+                              source_width*4,source_height);
+                } else {
+                    encoder->convert_into(*output.frame,data,pitch);
+                }
             });
+            // Unmap has completed. Never let a queued frame retain mapped memory.
+            item.frame.reset();
+            profile.staging_lifetime.since(item.acquired);
+            if (scratch)
+                encoder->convert_into(*output.frame,scratch->data[0],scratch->linesize[0]);
         }
         return output;
     }
@@ -87,7 +102,7 @@ class Recording {
     // The initial sample is prepared synchronously before reporting startup
     // success. Later v2 samples carry only an exclusive staging lease.
     bool acquire(int64_t tick, bool initial) {
-        Raw item{tick,textures.take()};
+        Raw item{tick,textures.take(),Clock::now()};
         if (!item.frame) {
             ++profile.staging_full;
             return false;
@@ -195,8 +210,19 @@ class Recording {
 
 public:
     Recording(const char* path, int x, int y, int w, int h, int rate,
-              bool legacy=false, bool gpu_timing=false, int out_w=0, int out_h=0)
-        : capture(x,y,w,h), fps(rate), serial(legacy) {
+              bool legacy=false, bool gpu_timing=false, int out_w=0, int out_h=0,
+              Conversion mode=Conversion::mapped)
+        : capture(x,y,w,h,mode==Conversion::gpu ? rate : 0), source_width(w), source_height(h),
+          fps(rate), serial(legacy) {
+        profile.mode = mode;
+        if (mode == Conversion::cpu) {
+            scratch.reset(av_frame_alloc());
+            if (!scratch) throw std::bad_alloc();
+            scratch->format = AV_PIX_FMT_BGRA;
+            scratch->width = w;
+            scratch->height = h;
+            avcheck(av_frame_get_buffer(scratch.get(),64),"aligned BGRA scratch");
+        }
         if (serial) capture.prepare(legacy_surface,gpu_timing);
         else textures.initialize([&](auto& slot){ capture.prepare(slot,gpu_timing); });
         std::promise<void> startup;
@@ -262,12 +288,18 @@ public:
     std::string report() const {
         std::ostringstream s;
         double seconds = std::max<int64_t>(1,stats.elapsed_us)/1e6;
-        s << "pipeline=" << (serial?"serial":"v2") << " requested_fps=" << fps
+        s << "pipeline=" << (serial?"serial":mode_name(profile.mode)) << " requested_fps=" << fps
           << " duration_s=" << seconds << " capture_fps=" << stats.captured/seconds
           << " delivered_updates_s=" << (stats.encoded-stats.duplicated)/seconds
           << " capture_timeouts=" << profile.timeouts << " pointer_only=" << profile.pointer_only
           << " no_update_slots=" << profile.idle_slots
-          << " nv12_buffers=" << profile.nv12_allocations
+          << " encoder_input=" << profile.input_format
+          << " duplicate_percent=" << (stats.encoded ? 100.0*stats.duplicated/stats.encoded : 0)
+          << " frame_buffers=" << profile.frame_allocations
+          << " nv12_buffers=" << (profile.mode==Conversion::bgra ? 0 : profile.frame_allocations)
+          << " raw_mean_depth=" << raw.mean_depth() << " raw_peak_depth=" << raw.peak_depth()
+          << " processed_mean_depth=" << processed.mean_depth()
+          << " processed_peak_depth=" << processed.peak_depth()
           << " discarded_raw=" << profile.raw_discarded
           << " missed_slots=" << profile.missed_slots << " staging_full=" << profile.staging_full
           << " queue_overflows=" << profile.raw_full+profile.processed_full

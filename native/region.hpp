@@ -3,6 +3,11 @@
 #include <optional>
 
 namespace desktop {
+// NV12 needs even extents. Never expand a crop beyond the requested pixels.
+constexpr int even_extent(int pixels) {
+    return pixels - pixels % 2;
+}
+
 struct Rect {
     int64_t left, top, right, bottom;
 };

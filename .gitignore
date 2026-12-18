@@ -93,3 +93,13 @@ benchmark_results/
 .env
 .env.*
 !.env.example
+
+# V3 benchmark artifacts
+/bars-*.mp4
+/v3_*.mp4
+readback.csv
+/web/capture/
+/*.mp4
+/*.mkv
+/*.avi
+/*.wav

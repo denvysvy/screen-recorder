@@ -47,10 +47,15 @@ class Channel {
     };
     std::array<std::optional<Entry>,N> slots;
     size_t head{}, size{};
+    uint64_t offers{}, occupancy{}, peak{};
     bool closed{};
     std::mutex mutex;
     std::condition_variable ready;
 public:
+    // Read only after joining workers. Sample depth immediately after each offer.
+    double mean_depth() const { return offers ? double(occupancy)/offers : 0; }
+    uint64_t peak_depth() const { return peak; }
+
     // Preserve the head (including PTS zero). An empty timing sample must
     // never evict a real update. Returning replaced counts only real losses.
     Push push(T item) {
@@ -58,6 +63,10 @@ public:
         {
             std::lock_guard lock(mutex);
             if (closed) return Push::closed;
+            auto depth = std::min(N,size+1);
+            ++offers;
+            occupancy += depth;
+            peak = std::max<uint64_t>(peak,depth);
             if (size == N) {
                 if (!item.frame) return Push::ignored;
                 auto& tail = slots[(head+N-1)%N];

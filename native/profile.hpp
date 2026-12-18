@@ -46,23 +46,41 @@ struct Metric {
     }
 };
 
+enum class Conversion { mapped, cpu, bgra, gpu };
+
+inline const char* mode_name(Conversion mode) {
+    switch (mode) {
+    case Conversion::cpu: return "cpu";
+    case Conversion::bgra: return "bgra";
+    case Conversion::gpu: return "gpu";
+    default: return "v2";
+    }
+}
+
 struct Profile {
+    Conversion mode = Conversion::mapped;
+    const char* input_format = "nv12";
+    Metric image_processing, staging_lifetime, mapped_lifetime, vp_submit;
     Metric capture_service, process_service, acquire, copy_submit, gpu_copy, map, unmap, readback, memcpy_cpu, convert,
            raw_wait, raw_latency, processed_wait, processed_latency, submit, receive, mux, finalize;
     uint64_t timeouts{}, pointer_only{}, staging_full{}, raw_full{}, processed_full{},
-             missed_slots{}, raw_discarded{}, captured_discarded{}, map_retries{}, idle_slots{}, nv12_allocations{};
+             missed_slots{}, raw_discarded{}, captured_discarded{}, map_retries{}, idle_slots{}, frame_allocations{};
     void print(std::ostream& out) const {
         out << "stage count mean_ms p95_ms max_ms total_ms\n" << std::fixed << std::setprecision(5);
         capture_service.print(out,"capture_service");
         process_service.print(out,"processing_service");
         acquire.print(out,"dxgi_acquire");
         copy_submit.print(out,"copy_submit");
-        gpu_copy.print(out,"gpu_copy");
+        gpu_copy.print(out,mode==Conversion::gpu ? "gpu_copy_and_vp" : "gpu_copy");
         map.print(out,"map");
         unmap.print(out,"unmap");
         readback.print(out,"readback_until_mapped");
         memcpy_cpu.print(out,"cpu_memcpy");
-        convert.print(out,"bgra_to_nv12");
+        convert.print(out,mode==Conversion::cpu ? "ram_bgra_to_nv12" : "bgra_to_nv12");
+        image_processing.print(out,"image_processing");
+        staging_lifetime.print(out,"staging_lifetime");
+        mapped_lifetime.print(out,"mapped_lifetime");
+        vp_submit.print(out,"video_processor_submit");
         raw_wait.print(out,"raw_consumer_wait");
         raw_latency.print(out,"raw_queue_latency");
         processed_wait.print(out,"processed_consumer_wait");

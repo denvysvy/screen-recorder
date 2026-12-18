@@ -1,6 +1,8 @@
 #pragma once
 #include "region.hpp"
 #include "profile.hpp"
+#include "video_processor.hpp"
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <d3d11.h>
@@ -158,14 +160,15 @@ class Capture {
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<IDXGIOutputDuplication> duplication;
     D3D11_TEXTURE2D_DESC staging_desc{};
+    std::unique_ptr<VideoProcessor> vp;
     std::mutex immediate;
     D3D11_BOX box{};
 
-    void open(const desktop::Candidate& target, UINT w, UINT h) {
+    void open(const desktop::Candidate& target, UINT w, UINT h, UINT gpu_rate) {
         ComPtr<ID3D11Device> dev;
         ComPtr<ID3D11DeviceContext> ctx;
         check(D3D11CreateDevice(target.adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | (gpu_rate ? D3D11_CREATE_DEVICE_VIDEO_SUPPORT : 0), nullptr, 0, D3D11_SDK_VERSION,
             &dev, nullptr, &ctx), "D3D11CreateDevice");
         ComPtr<IDXGIOutput1> output;
         check(target.output.As(&output), "IDXGIOutput1");
@@ -186,6 +189,10 @@ class Capture {
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.Usage = D3D11_USAGE_STAGING;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (gpu_rate) {
+            vp = std::make_unique<VideoProcessor>(dev.Get(),ctx.Get(),w,h,gpu_rate);
+            desc.Format = DXGI_FORMAT_NV12;
+        }
         staging_desc = desc;
         device = std::move(dev);
         context = std::move(ctx);
@@ -194,7 +201,7 @@ class Capture {
     }
 
 public:
-    Capture(int x, int y, int w, int h) {
+    Capture(int x, int y, int w, int h, UINT gpu_rate=0) {
         desktop::DpiScope dpi;
         std::ostringstream log;
         log << "DXGI requested physical pixels "
@@ -202,7 +209,7 @@ public:
         auto matches = desktop::enumerate(x,y,w,h,log);
         for (const auto& target : matches) {
             try {
-                open(target,w,h);
+                open(target,w,h,gpu_rate);
                 log << "Selected " << target.label << " local=" << box.left << ',' << box.top
                     << " CPU readback; encoder device selected independently by FFmpeg\n";
                 std::fputs(log.str().c_str(), stderr);
@@ -269,7 +276,12 @@ public:
                 context->Begin(slot.disjoint.Get());
                 context->End(slot.start.Get());
             }
-            context->CopySubresourceRegion(slot.texture.Get(), 0, 0, 0, 0, texture.Get(), 0, &box);
+            context->CopySubresourceRegion(vp ? vp->source() : slot.texture.Get(),
+                                           0,0,0,0,texture.Get(),0,&box);
+            if (vp) {
+                Metric::Timer blit{p.vp_submit};
+                context->CopyResource(slot.texture.Get(),vp->blit());
+            }
             if (slot.disjoint) {
                 context->End(slot.end.Get());
                 context->End(slot.disjoint.Get());
@@ -302,6 +314,7 @@ public:
         }
         // Successful Map synchronizes completion. The exclusive lease protects
         // this texture while the context submits work on other slots.
+        Metric::Timer lifetime{p.mapped_lifetime};
         struct Unmap {
             Capture& owner;
             Surface& slot;

@@ -61,7 +61,7 @@ static void buffers() {
 
 struct Desktop {
     using Surface = uint8_t;
-    Desktop(int,int,int,int) {}
+    Desktop(int,int,int,int,int) {}
     void prepare(Surface&,bool) {}
     template<class Send>
     void grab(Surface&,unsigned,Profile&,bool,Send send) { send(1); }

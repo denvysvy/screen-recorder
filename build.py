@@ -1,4 +1,6 @@
 import argparse
+import ctypes
+import filecmp
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,11 +31,33 @@ def main():
     ffmpeg = root / "ffmpeg/bin"
     target = dist / "ffmpeg/bin"
     target.mkdir(parents=True, exist_ok=True)
+    package_runtime(ffmpeg, target, None if args.python_only else
+                    root / "native/build/Release/recorder_engine.dll")
+
+
+def package_runtime(ffmpeg, target, engine):
     shutil.copy2(ffmpeg / "ffmpeg.exe", target)
     for dll in ffmpeg.glob("*.dll"):
-        shutil.copy2(dll, target)
-    if not args.python_only:
-        shutil.copy2(root / "native/build/Release/recorder_engine.dll", target)
+        if dll.name.lower() != "recorder_engine.dll":
+            shutil.copy2(dll, target)
+    packaged = target / "recorder_engine.dll"
+    if engine:
+        shutil.copy2(engine, packaged)
+        if not filecmp.cmp(engine, packaged, shallow=False):
+            raise RuntimeError("Packaged engine differs from Release build")
+        # Restrict dependency lookup to the staged DLL directory and System32.
+        api = ctypes.CDLL(str(packaged), winmode=0x100 | 0x800)
+        for name in ("start", "start_ex", "stop", "error", "report"):
+            getattr(api, "recorder_" + name)
+    else:
+        packaged.unlink(missing_ok=True)
+    encoders = subprocess.check_output(
+        [str(target / "ffmpeg.exe"), "-hide_banner", "-encoders"],
+        cwd=target, text=True, errors="replace")
+    available = {parts[1] for line in encoders.splitlines() if len(parts := line.split()) >= 2}
+    missing = {"libx264", "aac", "libvpx-vp9", "libopus", "libtheora", "libvorbis"} - available
+    if missing:
+        raise RuntimeError(f"Missing FFmpeg encoders: {sorted(missing)}")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from NativeRecorder import NativeRecorder
 
-from native.benchmark import cases, summary
+from native.benchmark import cases, summary, compare, MODES
 
 
 class Benchmark(unittest.TestCase):
@@ -34,6 +34,23 @@ class Benchmark(unittest.TestCase):
             expected = ["serial", "v2"] if i < 8 else ["v2", "serial"]
             self.assertEqual([x[-1] for x in matrix[i:i+2]], expected)
         self.assertEqual([x[3] for x in list(cases(1, False))[::2]], [30, 60, 120])
+
+    def test_v3_comparison(self):
+        matrix = list(cases(2, False, MODES, [60]))
+        self.assertEqual([x[-1] for x in matrix], list(MODES + MODES[::-1]))
+        fields = summary("""cpu_percent=14 gpu_samples=3 gpu_busiest_engine_percent=40
+h264_nvenc captured=60 encoded=60
+pipeline=cpu requested_fps=60 delivered_updates_s=60 duplicate_percent=0
+stage count mean_ms p95_ms max_ms total_ms
+ram_bgra_to_nv12 60 5 6 9 300
+cpu_memcpy 60 3 4 5 180""")
+        self.assertEqual(fields["conversion_p95_ms"], "6")
+        self.assertEqual(fields["gpu_samples"], "3")
+        cpu = dict(fields, requested_mode="cpu", run=1, width=1920, height=1080)
+        mapped = dict(cpu, requested_mode="v2", pipeline="v2", conversion_mean_ms="18")
+        fallback = dict(cpu, requested_mode="gpu")
+        self.assertEqual(list(compare([mapped, fallback])), [])
+        self.assertEqual(list(compare([mapped, cpu]))[0]["mapped_minus_copy_and_aligned_ms"], 10)
 
     def test_counters(self):
         fields = summary("""DXGI requested physical pixels DPI=per-monitor-v2

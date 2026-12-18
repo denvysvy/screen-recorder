@@ -8,12 +8,14 @@ body{
 #screen{
   position:fixed;
   inset:0;
-  width:100%;
-  height:100%;
-  object-fit:cover;
+  margin:auto;
+  max-width:100%;
+  max-height:100%;
+  pointer-events:none;
 }
 
 #overlay{
+  touch-action:none;
   position:fixed;
   inset:0;
   cursor:crosshair;
@@ -21,7 +23,7 @@ body{
 
 #selection{
   position:absolute;
-  border:2px solid orange;
+  outline:2px solid orange;
   box-shadow: 0 0 0 9999px rgba(0,0,0,0.45);
   display:none;
 }
