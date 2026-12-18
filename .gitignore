@@ -1,42 +1,95 @@
-
+# Python virtual environments
 venv/
 .venv/
 env/
 ENV/
 
-
+# Python cache
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
-
+# Logs
 *.log
-app.log
 
-MIT License.txt
+# Build artifacts
 build/
+build-*/
 dist/
+out/
 *.spec
-recorder.spec
-
 *.exe
+*.dll
+*.lib
+*.a
+*.obj
+*.o
+*.exp
+*.pdb
+*.ilk
+*.pch
 
+# CMake and CTest
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+Makefile
+compile_commands.json
+
+# Visual Studio
+.vs/
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.sln
+
+# IDE
 .idea/
+.vscode/
 *.iml
 
-
+# Operating system
 .DS_Store
 Thumbs.db
+Desktop.ini
 
-
+# Temporary files
 *.tmp
 *.temp
+*.bak
 
+# External dependencies
+/ffmpeg/
 
-ffmpeg/
-capture
+# Temporary recordings
+/capture/
 
+# Benchmark recordings
+/test*.mp4
+/test*.mkv
+/native_test*.mp4
+/native30.mp4
+/native60.mp4
+/native120.mp4
+/nvenc_test.mp4
+/dxgi_nvenc_test.mkv
+/control*.mp4
+/optimized*.mp4
+
+# Benchmark results
+bench-*/
+summary.csv
+benchmark_results/
+
+# Environment variables
 .env
-
-*.png
+.env.*
+!.env.example

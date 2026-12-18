@@ -1,151 +1,290 @@
 #pragma once
 #include "engine.h"
+#include "buffers.hpp"
 #include "encoder.hpp"
-#include <algorithm>
-#include <mutex>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <cstdio>
-#include <deque>
+#include <future>
+#include <latch>
 #include <thread>
 
 namespace {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono;
 
-struct Sample {
-    int64_t tick;
-    Frame frame;
+struct Realtime {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool cancelled{};
+    void cancel() {
+        std::lock_guard lock(mutex);
+        cancelled = true;
+        cv.notify_one();
+    }
+    Clock::time_point wait_until(Clock::time_point deadline) {
+        std::unique_lock lock(mutex);
+        cv.wait_until(lock,deadline,[&]{return cancelled;});
+        return Clock::now();
+    }
 };
 
-template<class Capture>
-class Recording {
-    Capture capture;
-    Encoder encoder;
-    int fps;
-    Clock::time_point epoch;
-    RecorderStats stats{};
-    std::mutex mutex;
-    std::condition_variable ready;
-    std::deque<Sample> queue;
-    std::atomic<bool> stopping{};
-    bool done = false;
-    int64_t last_tick = 0;
-    std::exception_ptr capture_error, writer_error;
-    std::thread producer, writer;
+template<class Lease>
+struct Sample {
+    int64_t tick{};
+    Lease frame;
+};
 
-    Frame read(unsigned timeout) {
-        Frame result;
-        capture.grab(timeout, [&](auto data, int pitch, unsigned count) {
+template<class Capture, class Schedule = Realtime, class Codec = Encoder>
+class Recording {
+    using Textures = Pool<typename Capture::Surface,3>;
+    // Four pending, one held by the writer, one being processed, one spare.
+    using Frames = Pool<Frame,7>;
+    using Raw = Sample<typename Textures::Lease>;
+    using Processed = Sample<typename Frames::Lease>;
+
+    Profile profile;
+    Capture capture;
+    std::unique_ptr<Codec> encoder;
+    Textures textures;
+    Frames frames;
+    typename Capture::Surface legacy_surface;
+    Channel<Raw,3> raw;
+    Channel<Processed,4> processed;
+    const int fps;
+    const bool serial;
+    Schedule schedule;
+    Clock::time_point epoch, last_attempt, capture_end;
+    RecorderStats stats{};
+    std::atomic<bool> stopping{};
+    std::atomic<int64_t> stop_us{-1};
+    void request_stop() {
+        stopping = true;
+        if constexpr (requires { schedule.cancel(); }) schedule.cancel();
+    }
+    std::latch capture_done{1};
+    std::once_flag shutdown;
+    int64_t last_tick{}, final_tick{-1};
+    std::exception_ptr capture_error, processing_error, writer_error;
+    std::thread producer, processor, writer;
+
+    void enqueue(Processed sample) {
+        auto result = processed.push(std::move(sample));
+        if (result != Push::accepted) ++profile.processed_full;
+        if (result == Push::replaced) ++profile.captured_discarded;
+    }
+
+    Processed convert(Raw& item) {
+        Processed output{item.tick,{}};
+        if (item.frame) {
+            output.frame = frames.take();
+            if (!output.frame) throw std::logic_error("NV12 pool invariant");
+            capture.read(serial ? legacy_surface : *item.frame,profile,serial,[&](auto data, int pitch) {
+                encoder->convert_into(*output.frame,data,pitch);
+            });
+        }
+        return output;
+    }
+
+    // The initial sample is prepared synchronously before reporting startup
+    // success. Later v2 samples carry only an exclusive staging lease.
+    bool acquire(int64_t tick, bool initial) {
+        Raw item{tick,textures.take()};
+        if (!item.frame) {
+            ++profile.staging_full;
+            return false;
+        }
+        bool fresh = false;
+        capture.grab(serial ? legacy_surface : *item.frame,initial ? 50 : (serial ? 0 : 1),profile,serial,[&](unsigned count) {
+            fresh = true;
             ++stats.captured;
-            if (count > 1) stats.coalesced += count - 1;
-            result = encoder.convert(data, pitch);
+            if (count > 1) stats.coalesced += count-1;
+            if (serial || initial) enqueue(convert(item));
         });
-        return result;
+        if (initial) return fresh;
+        if (!fresh) {
+            ++profile.idle_slots;
+            item.frame.reset();
+        }
+        if (serial) {
+            if (!fresh) enqueue({tick,{}});
+        } else {
+            auto result = raw.push(std::move(item));
+            if (result != Push::accepted) ++profile.raw_full;
+            if (result == Push::replaced) ++profile.raw_discarded;
+        }
+        return fresh;
     }
 
     void produce() noexcept {
         try {
             int64_t next = 1;
             while (!stopping) {
-                std::this_thread::sleep_until(epoch + nanoseconds(next*1000000000LL/fps));
+                last_attempt = schedule.wait_until(epoch + nanoseconds(next*1000000000LL/fps));
                 if (stopping) break;
-                auto us = duration_cast<microseconds>(Clock::now()-epoch).count();
-                auto tick = std::max<int64_t>(next, (us*fps+500000)/1000000);
-                stats.dropped += tick-next;
+                auto elapsed = duration_cast<nanoseconds>(last_attempt-epoch).count();
+                auto tick = std::max<int64_t>(next, (elapsed+1)*fps/1000000000LL);
+                Metric::Timer timer{profile.capture_service};
+                acquire(tick,false);
+                profile.missed_slots += tick-next;
                 next = tick+1;
-                auto frame = read(0);
                 last_tick = tick;
-                {
-                    std::lock_guard lock(mutex);
-                    if (queue.size() >= 4) {
-                        if (!frame) continue;
-                        // Keep the first frame and the most recent desktop state.
-                        if (queue.back().frame) ++stats.dropped;
-                        queue.pop_back();
-                    }
-                    queue.push_back({tick, std::move(frame)});
-                }
-                ready.notify_one();
             }
         } catch (...) {
             capture_error = std::current_exception();
         }
-        {
-            std::lock_guard lock(mutex);
-            done = true;
+        capture_end = Clock::now();
+        auto requested = stop_us.load();
+        if (!capture_error && requested >= 0) {
+            // Complete the timeline if a worker was descheduled before stop.
+            int64_t end_tick = (requested*fps+999999)/1000000-1;
+            if (end_tick > last_tick) {
+                profile.missed_slots += end_tick-last_tick;
+                last_tick = end_tick;
+            }
         }
-        ready.notify_one();
+        if (serial) {
+            final_tick = last_tick;
+            processed.close();
+        } else raw.close();
+        capture_done.count_down();
     }
 
-    void consume() noexcept {
+    void process() noexcept {
         try {
-            Frame last;
-            int64_t pts = 0;
-            for (;;) {
-                std::unique_lock lock(mutex);
-                ready.wait(lock, [&]{ return done || !queue.empty(); });
-                if (queue.empty()) break;
-                auto item = std::move(queue.front());
-                queue.pop_front();
-                lock.unlock();
-                while (pts <= item.tick) {
-                    if (pts == item.tick && item.frame) last = std::move(item.frame);
-                    else ++stats.duplicated;
-                    last->pts = pts++;
-                    encoder.send(last.get(), stats.encoded);
-                }
+            while (auto sample = raw.pop(profile.raw_wait,profile.raw_latency)) {
+                if (writer_failed()) break;
+                Metric::Timer timer{profile.process_service};
+                enqueue(convert(*sample));
             }
-            // A full queue may have suppressed the final static samples.
-            while (pts <= last_tick) {
-                last->pts = pts++;
-                ++stats.duplicated;
-                encoder.send(last.get(), stats.encoded);
-            }
-            encoder.finish(stats.encoded);
+            // close/pop synchronizes publication of the final slot, even
+            // when no lease remained for the last attempted capture.
+            if (!writer_failed()) final_tick = last_tick;
         } catch (...) {
-            writer_error = std::current_exception();
-            stopping = true;
+            processing_error = std::current_exception();
+            request_stop();
         }
+        processed.close();
+    }
+
+    std::atomic<bool> failed{};
+    bool writer_failed() const { return failed.load(); }
+
+    void consume() {
+        typename Frames::Lease last;
+        int64_t pts = 0;
+        auto emit = [&](int64_t tick, typename Frames::Lease frame) {
+            while (pts <= tick) {
+                if (pts == tick && frame) last = std::move(frame);
+                else ++stats.duplicated;
+                (*last)->pts = pts++;
+                encoder->send(last->get(), stats.encoded);
+            }
+        };
+        while (auto item = processed.pop(profile.processed_wait,profile.processed_latency))
+            emit(item->tick,std::move(item->frame));
+        emit(final_tick,{});
+        encoder->finish(stats.encoded);
+    }
+
+    void join() {
+        if (producer.joinable()) producer.join();
+        else raw.close();
+        if (processor.joinable()) processor.join();
+        else processed.close();
+        if (writer.joinable()) writer.join();
     }
 
 public:
-    Recording(const char* path, int x, int y, int w, int h, int rate)
-        : capture(x,y,w,h), encoder(path,w,h,rate), fps(rate) {
-        std::snprintf(stats.encoder, sizeof stats.encoder, "%s", encoder.name());
-        auto limit = Clock::now()+seconds(1);
-        Frame first;
-        while (!first && Clock::now() < limit) first = read(50);
-        if (!first) throw std::runtime_error("No initial desktop frame");
-        queue.push_back({0,std::move(first)});
-        epoch = Clock::now();
-        producer = std::thread(&Recording::produce, this);
+    Recording(const char* path, int x, int y, int w, int h, int rate,
+              bool legacy=false, bool gpu_timing=false, int out_w=0, int out_h=0)
+        : capture(x,y,w,h), fps(rate), serial(legacy) {
+        if (serial) capture.prepare(legacy_surface,gpu_timing);
+        else textures.initialize([&](auto& slot){ capture.prepare(slot,gpu_timing); });
+        std::promise<void> startup;
+        auto initialized = startup.get_future();
+        writer = std::thread([this,path,w,h,out_w,out_h,start=std::move(startup)]() mutable {
+            try {
+                encoder = std::make_unique<Codec>(path,w,h,fps,profile,out_w?out_w:w,out_h?out_h:h);
+                std::snprintf(stats.encoder,sizeof stats.encoder,"%s",encoder->name());
+            } catch (...) {
+                start.set_exception(std::current_exception());
+                return;
+            }
+            start.set_value();
+            try {
+                consume();
+            } catch (...) {
+                writer_error = std::current_exception();
+                failed = true;
+                request_stop();
+            }
+        });
         try {
-            writer = std::thread(&Recording::consume, this);
+            initialized.get();
+            auto limit = Clock::now()+seconds(1);
+            while (!acquire(0,true))
+                if (Clock::now() >= limit) throw std::runtime_error("No initial desktop frame");
+            last_attempt = epoch = Clock::now();
+            if (!serial) processor = std::thread(&Recording::process,this);
+            producer = std::thread(&Recording::produce,this);
         } catch (...) {
-            stopping = true;
-            producer.join();
+            request_stop();
+            join();
             throw;
         }
     }
 
     ~Recording() {
-        stopping = true;
-        if (producer.joinable()) producer.join();
-        if (writer.joinable()) writer.join();
+        request_stop();
+        join();
     }
+
+    void wait_for_capture_end() { capture_done.wait(); }
 
     void stop(RecorderStats& out) {
-        auto end = Clock::now();
-        stopping = true;
-        producer.join();
-        writer.join();
-        stats.elapsed_us = duration_cast<microseconds>(end-epoch).count();
+        std::call_once(shutdown,[&] {
+            auto end = Clock::now();
+            if constexpr (std::is_same_v<Schedule,Realtime>)
+                stop_us = duration_cast<microseconds>(end-epoch).count();
+            request_stop();
+            join();
+            if (capture_error) end = last_attempt;
+            else if (writer_error || processing_error) end = std::min(end,capture_end);
+            stats.elapsed_us = duration_cast<microseconds>(end-epoch).count();
+            stats.dropped = profile.missed_slots + profile.staging_full +
+                            profile.raw_discarded + profile.captured_discarded;
+        });
         out = stats;
         if (writer_error) std::rethrow_exception(writer_error);
+        if (processing_error) std::rethrow_exception(processing_error);
         if (capture_error) std::rethrow_exception(capture_error);
     }
-};
 
+    std::string report() const {
+        std::ostringstream s;
+        double seconds = std::max<int64_t>(1,stats.elapsed_us)/1e6;
+        s << "pipeline=" << (serial?"serial":"v2") << " requested_fps=" << fps
+          << " duration_s=" << seconds << " capture_fps=" << stats.captured/seconds
+          << " delivered_updates_s=" << (stats.encoded-stats.duplicated)/seconds
+          << " capture_timeouts=" << profile.timeouts << " pointer_only=" << profile.pointer_only
+          << " no_update_slots=" << profile.idle_slots
+          << " nv12_buffers=" << profile.nv12_allocations
+          << " discarded_raw=" << profile.raw_discarded
+          << " missed_slots=" << profile.missed_slots << " staging_full=" << profile.staging_full
+          << " queue_overflows=" << profile.raw_full+profile.processed_full
+          << " raw_full=" << profile.raw_full << " processed_full=" << profile.processed_full
+          << " discarded_processed=" << profile.captured_discarded
+          << " map_retries=" << profile.map_retries << '\n';
+        auto writer_ns = profile.submit.total + profile.receive.total + profile.mux.total;
+        auto busiest = std::max({profile.capture_service.total,profile.process_service.total,writer_ns});
+        s << "frame_budget_ms=" << 1000.0/fps
+          << " highest_measured_worker_time="
+          << (busiest == writer_ns ? "encoder_mux" :
+              busiest == profile.process_service.total ? "processing" : "capture")
+          << " capture_ms=" << profile.capture_service.total/1e6
+          << " processing_ms=" << profile.process_service.total/1e6
+          << " encoder_mux_ms=" << writer_ns/1e6 << '\n';
+        profile.print(s);
+        return s.str();
+    }
+};
 }

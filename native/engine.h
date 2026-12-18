@@ -16,6 +16,12 @@ typedef struct RecorderStats {
 } RecorderStats;
 // Single session. Serialize calls. UTF-8 output path. Zero means success.
 API int recorder_start(const char* path, int x, int y, int width, int height, int fps);
+// flags: bit 0 = serial baseline, bit 1 = GPU timestamps.
+// Pass zero output dimensions to keep the crop size.
+API int recorder_start_ex(const char* path, int x, int y, int width, int height, int fps,
+                          int flags, int output_width, int output_height);
+// Available on the calling thread after stop, until its next start/stop.
+API const char* recorder_report(void);
 API int recorder_stop(RecorderStats* stats);
 API const char* recorder_error(void);
 #ifdef __cplusplus

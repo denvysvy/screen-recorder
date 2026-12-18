@@ -4,7 +4,8 @@
 
 int main(int argc, char** argv) try {
     if (argc != 2) return 2;
-    Encoder encoder(argv[1], 320, 180, 60);
+    Profile profile;
+    Encoder encoder(argv[1], 320, 180, 60, profile, 320, 180);
     int64_t count = 0;
     constexpr int stride = 320*4 + 64;
     std::vector<uint8_t> pixels(stride*180);
@@ -18,6 +19,7 @@ int main(int argc, char** argv) try {
     }
     encoder.finish(count);
     std::cout << encoder.name() << " packets=" << count << '\n';
+    profile.print(std::cout);
     return count == 60 ? 0 : 1;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
