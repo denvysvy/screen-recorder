@@ -6,3 +6,4 @@ pywebview
 loguru
 soundfile
 pyinstaller
+sounddevice

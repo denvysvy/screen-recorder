@@ -43,7 +43,7 @@ function renderMainPage(){
   main.innerHTML = `
     <header class="header">
       <label for="FPS" class="hint">FPS</label>
-      <input  id="FPS" name="choice" class="FPS-input" placeholder="${stateMain.fps}" value="${stateMain.fps}" type="number" min="1" max="80" step="1" >
+      <input  id="FPS" name="choice" class="FPS-input" placeholder="${stateMain.fps}" value="${stateMain.fps}" type="number" min="1" max="240" step="1" >
 
       <label for="resolution" class="hint">Resolution</label>
       <select id="resolution" class="Resolution-input">
@@ -107,8 +107,8 @@ function renderMainPage(){
   fpsInput.addEventListener("input", (e) => {
     if (e.target.value < 1) {
       e.target.value = 1;
-    } else if (e.target.value > 60) {
-      e.target.value = 60;
+    } else if (e.target.value > 240) {
+      e.target.value = 240;
     }     
     stateMain.fps = parseInt(e.target.value);
   });
@@ -285,12 +285,19 @@ function cancelRec() {
 
 // ----------------------------------------- Recording page --------------------
 
-function renderRecordingPage() {
+async function renderRecordingPage() {
   
   const main = document.querySelector(".main");
   remainingSeconds = stopTime;
   
-  startRecRequest();
+  document.querySelector(".js-cancel-button").disabled = true;
+  try {
+    await startRecRequest();
+  } catch (error) {
+    alert(String(error));
+    renderMainPage();
+    return;
+  }
   startRecording();
   main.innerHTML = `
     <div class="recording-indicator">
@@ -383,9 +390,16 @@ function formatTime(totalSeconds) {
 
 // buttons
 
-function stopRec() {
-  cleanUpRecording()
-  stopRecRequest();
+async function stopRec() {
+  document.querySelector(".js-stop-recording-button").disabled = true;
+  cleanUpRecording();
+  try {
+    await stopRecRequest();
+  } catch (error) {
+    alert(String(error));
+    renderMainPage();
+    return;
+  }
   renderSavingPage();
 }
 function cleanUpRecording() {
@@ -457,13 +471,20 @@ function renderSavingPage() {
 
 // buttons
 
-function saveRec() {
+async function saveRec() {
   const nameInput = document.querySelector('.js-saving-input-name');
   const typeSelect = document.querySelector('.js-saving-input-type');
   fileName = nameInput.value.trim() || 'defult';
   fileType = typeSelect.value;
-  saveRecRequest(fileName, fileType);
-  renderMainPage();
+  const button = document.querySelector(".js-saving-button");
+  button.disabled = true;
+  try {
+    await saveRecRequest(fileName, fileType);
+    renderMainPage();
+  } catch (error) {
+    alert(String(error));
+    button.disabled = false;
+  }
 }
 
 

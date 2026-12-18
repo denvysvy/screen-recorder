@@ -1,19 +1,18 @@
 import sys
 import os
-from time import time
+from time import time_ns
 from tkinter import filedialog
 from LogManager import log
 
 
-directory = 'C:/Users/foxcv/Downloads'
+directory = os.path.expanduser("~/Downloads")
+if not os.path.isdir(directory):
+    directory = os.path.expanduser("~")
 
 
-
-video_cap = ""
-audio_cap = ""
 
 time_id = None
-types = {'video': video_cap, 'audio': audio_cap}
+types = {"video": "", "audio": ""}
 
 def get_exe_dir():
     if getattr(sys, "frozen", False):
@@ -46,8 +45,8 @@ def debag():
 
 
 def generate_time_id() -> None:
-    global time_id, video_cap, audio_cap
-    time_id = round(time() * 100)
+    global time_id
+    time_id = time_ns()
     log(log_type="TIMEID", time_id=time_id)
 
 def get_time_id() -> int | None:
@@ -57,7 +56,7 @@ def get_time_id() -> int | None:
 
 
 def config_cap_dir() -> None:
-    global video_cap, audio_cap, types
+    global types
     video_cap = combine_file_with_id(r"video.avi")
     audio_cap = combine_file_with_id(r"audio.wav")
     types = {'video': video_cap, 'audio': audio_cap}
@@ -113,7 +112,7 @@ def combine_filename_with_dir(filename):
 
 def ask_directory():
     global directory
-    directory = filedialog.askdirectory()
+    directory = filedialog.askdirectory() or directory
 def get_dir():
     return directory
 

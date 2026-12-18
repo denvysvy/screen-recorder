@@ -2,8 +2,8 @@ import os
 import webview
 from time import sleep
 from PIL import Image
-from RecordManager import record, stop_record, save_video
-from DirManager import ask_directory, get_dir, video_cap, screenshot_dir, clean_cap, BASE_DIR, WEB_DIR
+from RecordManager import record, stop_record, save_video, clean_recording
+from DirManager import ask_directory, get_dir, video_cap, screenshot_dir, BASE_DIR, WEB_DIR
 import mss
 from LogManager import log
 
@@ -31,9 +31,11 @@ class Api:
 
     def stop_record(self) -> dict[str, str]:
         global recording
-        stop_record(settings)
+        try:
+            stop_record(settings)
+        finally:
+            recording = False
         log(log_type="RECORDING", message="Stop recording")
-        recording = False
         return {"status": "stopped"}
 
     def save_file(self, filename: str, filetype: str) -> None:
@@ -121,7 +123,7 @@ def open_selector() -> None:
 def get_full_screen() -> tuple[int, int, int, int]:
     with mss.mss() as sct:
         monitor = sct.monitors[0]
-        return monitor["left"], monitor["top"], monitor["width"], monitor["height"]
+        return monitor["top"], monitor["left"], monitor["width"], monitor["height"]
 
 
 def save_screen() -> None:
@@ -129,6 +131,7 @@ def save_screen() -> None:
         monitor = sct.monitors[0]
         img = sct.grab(monitor)
         image = Image.frombytes("RGB", img.size, img.rgb)
+        os.makedirs(os.path.dirname(screenshot_dir), exist_ok=True)
         image.save(screenshot_dir)
 
 
@@ -153,7 +156,7 @@ def clean_up() -> None:
     if recording:
         stop_record(settings)
         log(log_type="RECORDING", message='Recording interrupt')
-    clean_cap()
+    clean_recording()
 
 
 

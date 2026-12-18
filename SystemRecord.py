@@ -4,6 +4,7 @@ import queue
 import threading
 import numpy as np
 import time
+from time import perf_counter
 from LogManager import log
 mic_queue = queue.Queue()
 system_queue = queue.Queue()
@@ -12,11 +13,25 @@ stop_event = threading.Event()
 
 mic_stream = None
 system_stream = None
+mic_start = system_start = None
+
+
+def first_sample_time(timing):
+    # Translate PortAudio's ADC clock to the video host clock.
+    return perf_counter() - max(0, timing.currentTime - timing.inputBufferAdcTime)
+
+
+def audio_start(ismic, issystem):
+    starts = [t for t in (mic_start if ismic else None,
+                          system_start if issystem else None) if t is not None]
+    return max(starts, default=None)
+
 
 
 # ---------------- MIC ----------------
 def start_recording_mic(device: int, fs: int = 44100, channels: int = 1) -> None:
-    global mic_stream
+    global mic_stream, mic_start
+    mic_start = None
     mic_stream = sd.InputStream(
         device=device,
         samplerate=fs,
@@ -29,6 +44,9 @@ def start_recording_mic(device: int, fs: int = 44100, channels: int = 1) -> None
 
 
 def mic_callback(indata, frames, time, status):
+    global mic_start
+    if mic_start is None:
+        mic_start = first_sample_time(time)
     if status:
         log(level="debug", log_type="MICCALLBACK", status=status)
     mic_queue.put(indata.copy())
@@ -37,7 +55,8 @@ def mic_callback(indata, frames, time, status):
 # ---------------- SYSTEM AUDIO ----------------
 
 def start_recording_system(device: int, fs: int = 44100, channels: int = 2) -> None:
-    global system_stream
+    global system_stream, system_start
+    system_start = None
     system_stream = sd.InputStream(
         device=device,
         samplerate=fs,
@@ -51,6 +70,9 @@ def start_recording_system(device: int, fs: int = 44100, channels: int = 2) -> N
 
 
 def system_callback(indata, frames, time, status):
+    global system_start
+    if system_start is None:
+        system_start = first_sample_time(time)
     if status:
         log(level="debug", log_type="SYSTEMCALLBACK", status=status)
     system_queue.put(indata.copy())
@@ -64,10 +86,12 @@ def stop_audio() -> None:
     if mic_stream:
         mic_stream.stop()
         mic_stream.close()
+        mic_stream = None
         log(log_type="MICRECORD", message="Mic audio recording stopped")
     if system_stream:
         system_stream.stop()
         system_stream.close()
+        system_stream = None
         log(log_type="SYSTEMRECORD", message="System audio recording stopped")
 
 # ---------------- DEVICE FINDERS ----------------
